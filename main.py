@@ -1,105 +1,320 @@
-import json, unittest, datetime
+import os
+import cv2
+import numpy as np
+import base64
+from datetime import datetime, date, timedelta
+from flask import Flask, render_template, request, jsonify, redirect, url_for, flash, Response
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.orm import DeclarativeBase
+from werkzeug.utils import secure_filename
+import json
 
-with open("./data-1.json","r") as f:
-    jsonData1 = json.load(f)
-with open("./data-2.json","r") as f:
-    jsonData2 = json.load(f)
-with open("./data-result.json","r") as f:
-    jsonExpectedResult = json.load(f)
+class Base(DeclarativeBase):
+    pass
 
+db = SQLAlchemy(model_class=Base)
 
-def convertFromFormat1 (jsonObject):
+# Create the app
+app = Flask(__name__)
+# Setup a secret key, required by sessions
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or "attendance_secret_key_2024"
+# Configure the database, relative to the app instance folder
+app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("DATABASE_URL") or "sqlite:///attendance.db"
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+    "pool_recycle": 300,
+    "pool_pre_ping": True,
+}
+app.config['UPLOAD_FOLDER'] = 'uploads'
 
-    # Convert from Format 1 (flat structure with slash-separated location)
+# Initialize the app with the extension
+db.init_app(app)
+
+# Ensure upload folder exists
+os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+
+# Initialize face detection
+face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+
+with app.app_context():
+    # Import models after db is initialized
+    from models import User, Attendance
+    db.create_all()
+
+@app.route('/')
+def index():
+    """Main dashboard showing attendance overview"""
+    today = date.today()
+    total_users = User.query.filter_by(is_active=True).count()
+    today_attendance = Attendance.query.filter_by(date=today).count()
     
-    # Parse the location string
-    location_parts = jsonObject["location"].split("/")
+    return render_template('dashboard.html', 
+                         total_users=total_users,
+                         today_attendance=today_attendance,
+                         today=today)
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    """User registration page"""
+    if request.method == 'POST':
+        name = request.form['name']
+        email = request.form['email']
+        employee_id = request.form['employee_id']
+        department = request.form['department']
+        
+        # Check if user already exists
+        if User.query.filter_by(email=email).first():
+            flash('User with this email already exists!', 'error')
+            return redirect(url_for('register'))
+        
+        if User.query.filter_by(employee_id=employee_id).first():
+            flash('Employee ID already exists!', 'error')
+            return redirect(url_for('register'))
+        
+        # Handle photo upload
+        if 'photo' not in request.files:
+            flash('Please upload a photo!', 'error')
+            return redirect(url_for('register'))
+        
+        file = request.files['photo']
+        if file.filename == '':
+            flash('Please select a photo!', 'error')
+            return redirect(url_for('register'))
+        
+        if file:
+            filename = secure_filename(f"{employee_id}_{file.filename}")
+            filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+            file.save(filepath)
+            
+            # Extract and store face encoding
+            face_encoding = extract_face_encoding(filepath)
+            if face_encoding is None:
+                flash('No face detected in the photo. Please upload a clear photo.', 'error')
+                os.remove(filepath)  # Clean up uploaded file
+                return redirect(url_for('register'))
+            
+            # Create new user
+            user = User(
+                name=name,
+                email=email,
+                employee_id=employee_id,
+                department=department,
+                face_encoding=face_encoding,
+                photo_path=filepath
+            )
+            
+            db.session.add(user)
+            db.session.commit()
+            
+            flash('Registration successful!', 'success')
+            return redirect(url_for('index'))
     
-    result = {
-        "deviceID": jsonObject["deviceID"],
-        "deviceType": jsonObject["deviceType"], 
-        "timestamp": jsonObject["timestamp"],
-        "location": {
-            "country": location_parts[0],
-            "city": location_parts[1],
-            "area": location_parts[2],
-            "factory": location_parts[3],
-            "section": location_parts[4]
-        },
-        "data": {
-            "status": jsonObject["operationStatus"],
-            "temperature": jsonObject["temp"]
-        }
-    }
+    return render_template('register.html')
+
+@app.route('/attendance')
+def attendance():
+    """Attendance marking page"""
+    return render_template('attendance.html')
+
+@app.route('/camera_feed')
+def camera_feed():
+    """Video streaming route"""
+    return Response(generate_camera_frames(), 
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
+
+@app.route('/mark_attendance', methods=['POST'])
+def mark_attendance():
+    """Mark attendance via face recognition"""
+    try:
+        # Get image data from request
+        image_data = request.json.get('image')
+        if not image_data:
+            return jsonify({'error': 'No image data provided'}), 400
+        
+        # Decode base64 image
+        image_bytes = base64.b64decode(image_data.split(',')[1])
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        
+        # Detect and recognize face
+        user_id, confidence = recognize_face(frame)
+        
+        if user_id:
+            user = User.query.get(user_id)
+            today = date.today()
+            
+            # Check if already marked attendance today
+            existing_attendance = Attendance.query.filter_by(
+                user_id=user_id, 
+                date=today
+            ).first()
+            
+            if existing_attendance:
+                if existing_attendance.check_out_time is None:
+                    # Mark check-out
+                    existing_attendance.check_out_time = datetime.utcnow()
+                    db.session.commit()
+                    return jsonify({
+                        'success': True, 
+                        'message': f'Check-out successful for {user.name}',
+                        'action': 'check-out',
+                        'time': existing_attendance.check_out_time.strftime('%H:%M:%S')
+                    })
+                else:
+                    return jsonify({
+                        'success': False, 
+                        'message': f'{user.name} has already completed attendance for today'
+                    })
+            else:
+                # Mark check-in
+                attendance = Attendance(
+                    user_id=user_id,
+                    confidence_score=confidence,
+                    date=today
+                )
+                db.session.add(attendance)
+                db.session.commit()
+                
+                return jsonify({
+                    'success': True, 
+                    'message': f'Check-in successful for {user.name}',
+                    'action': 'check-in',
+                    'time': attendance.check_in_time.strftime('%H:%M:%S')
+                })
+        else:
+            return jsonify({
+                'success': False, 
+                'message': 'Face not recognized. Please register first.'
+            })
+            
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/reports')
+def reports():
+    """Attendance reports page"""
+    # Get date range from query params
+    start_date = request.args.get('start_date', date.today().strftime('%Y-%m-%d'))
+    end_date = request.args.get('end_date', date.today().strftime('%Y-%m-%d'))
     
-    return result
-
-
-def convertFromFormat2 (jsonObject):
-
-    # Convert from Format 2 (nested structure with ISO timestamp)
+    # Parse dates
+    start = datetime.strptime(start_date, '%Y-%m-%d').date()
+    end = datetime.strptime(end_date, '%Y-%m-%d').date()
     
-    # Convert ISO timestamp to Unix timestamp
-    iso_timestamp = jsonObject["timestamp"]
-    dt = datetime.datetime.fromisoformat(iso_timestamp.replace('Z', '+00:00'))
-    unix_timestamp = int(dt.timestamp() * 1000)  # Convert to milliseconds
+    # Get attendance records
+    attendance_records = db.session.query(Attendance, User).join(User).filter(
+        Attendance.date.between(start, end)
+    ).order_by(Attendance.date.desc(), Attendance.check_in_time.desc()).all()
     
-    result = {
-        "deviceID": jsonObject["device"]["id"],
-        "deviceType": jsonObject["device"]["type"],
-        "timestamp": unix_timestamp,
-        "location": {
-            "country": jsonObject["country"],
-            "city": jsonObject["city"], 
-            "area": jsonObject["area"],
-            "factory": jsonObject["factory"],
-            "section": jsonObject["section"]
-        },
-        "data": jsonObject["data"]  # Keep the data object as is
-    }
+    return render_template('reports.html', 
+                         attendance_records=attendance_records,
+                         start_date=start_date,
+                         end_date=end_date)
+
+def extract_face_encoding(image_path):
+    """Extract face encoding from image using OpenCV"""
+    try:
+        # Read image
+        img = cv2.imread(image_path)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        
+        # Detect faces
+        faces = face_cascade.detectMultiScale(gray, 1.1, 4)
+        
+        if len(faces) > 0:
+            # Take the first detected face
+            (x, y, w, h) = faces[0]
+            
+            # Extract face region
+            face_region = gray[y:y+h, x:x+w]
+            
+            # Resize to standard size for comparison
+            face_region = cv2.resize(face_region, (100, 100))
+            
+            # Convert to string for storage (simplified encoding)
+            face_encoding = base64.b64encode(face_region.tobytes()).decode('utf-8')
+            return face_encoding
+        
+        return None
+    except Exception as e:
+        print(f"Error extracting face encoding: {e}")
+        return None
+
+def recognize_face(frame):
+    """Recognize face in the given frame"""
+    try:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        faces = face_cascade.detectMultiScale(gray, 1.1, 4)
+        
+        if len(faces) > 0:
+            (x, y, w, h) = faces[0]
+            face_region = gray[y:y+h, x:x+w]
+            face_region = cv2.resize(face_region, (100, 100))
+            
+            # Get all users
+            users = User.query.filter_by(is_active=True).all()
+            
+            best_match = None
+            best_score = float('inf')
+            
+            for user in users:
+                if user.face_encoding:
+                    # Decode stored face encoding
+                    stored_face = base64.b64decode(user.face_encoding.encode('utf-8'))
+                    stored_face = np.frombuffer(stored_face, dtype=np.uint8).reshape(100, 100)
+                    
+                    # Calculate similarity (simple MSE)
+                    mse = np.mean((face_region - stored_face) ** 2)
+                    
+                    if mse < best_score:
+                        best_score = mse
+                        best_match = user.id
+            
+            # Threshold for recognition (adjust as needed)
+            if best_score < 1000:  # This threshold may need adjustment
+                confidence = 1 - (best_score / 1000)
+                return best_match, confidence
+        
+        return None, 0
+    except Exception as e:
+        print(f"Error in face recognition: {e}")
+        return None, 0
+
+def generate_camera_frames():
+    """Generate camera frames for live feed"""
+    cap = cv2.VideoCapture(0)
     
-    return result
-
-
-def main (jsonObject):
-
-    result = {}
-
-    if (jsonObject.get('device') == None):
-        result = convertFromFormat1(jsonObject)
+    if not cap.isOpened():
+        # If no camera available, generate a placeholder frame
+        placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
+        cv2.putText(placeholder, 'No Camera Available', (150, 240), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        
+        while True:
+            ret, buffer = cv2.imencode('.jpg', placeholder)
+            frame = buffer.tobytes()
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
     else:
-        result = convertFromFormat2(jsonObject)
-
-    return result
-
-
-class TestSolution(unittest.TestCase):
-
-    def test_sanity(self):
-
-        result = json.loads(json.dumps(jsonExpectedResult))
-        self.assertEqual(
-            result,
-            jsonExpectedResult
-        )
-
-    def test_dataType1(self):
-
-        result = main (jsonData1)
-        self.assertEqual(
-            result,
-            jsonExpectedResult,
-            'Converting from Type 1 failed'
-        )
-
-    def test_dataType2(self):
-
-        result = main (jsonData2)
-        self.assertEqual(
-            result,
-            jsonExpectedResult,
-            'Converting from Type 2 failed'
-        )
+        try:
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                
+                # Detect faces and draw rectangles
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                faces = face_cascade.detectMultiScale(gray, 1.1, 4)
+                
+                for (x, y, w, h) in faces:
+                    cv2.rectangle(frame, (x, y), (x+w, y+h), (255, 0, 0), 2)
+                
+                ret, buffer = cv2.imencode('.jpg', frame)
+                frame = buffer.tobytes()
+                
+                yield (b'--frame\r\n'
+                       b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+        finally:
+            cap.release()
 
 if __name__ == '__main__':
-    unittest.main()
+    app.run(host='0.0.0.0', port=5000, debug=True)
